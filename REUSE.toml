@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: The ilaro Authors
+# SPDX-License-Identifier: 0BSD
+
+version = 1
+SPDX-PackageName = "ilaro"
+SPDX-PackageDownloadLocation = "https://github.com/metio/ilaro"
+
+# The licence text carries no comment.
+[[annotations]]
+path = ["LICENSE"]
+precedence = "override"
+SPDX-FileCopyrightText = "The ilaro Authors"
+SPDX-License-Identifier = "0BSD"

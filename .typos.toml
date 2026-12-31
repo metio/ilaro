@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: The ilaro Authors
+# SPDX-License-Identifier: 0BSD
+
+[default.extend-words]
+edn = "edn"
+ilaro = "ilaro"
+
+[files]
+extend-exclude = ["LICENSES/"]

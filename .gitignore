@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: The ilaro Authors
+# SPDX-License-Identifier: 0BSD
+
+.idea/
+.vscode/
+.DS_Store
+.claude/settings.local.json
+.breto.local.edn

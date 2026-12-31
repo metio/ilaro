@@ -1,0 +1,8 @@
+;; SPDX-FileCopyrightText: The ilaro Authors
+;; SPDX-License-Identifier: 0BSD
+
+{:packages ["@lint"]
+ :commands {"ci-local" {:run "true"
+                        :description "The checks to run before a push; none yet"}
+            "ci-full" {:depends ["ci-local"]
+                       :description "Every check, the long-running ones included; none yet"}}}
