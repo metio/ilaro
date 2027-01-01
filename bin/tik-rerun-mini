@@ -1,0 +1,214 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: The ilaro Authors
+# SPDX-License-Identifier: 0BSD
+
+# tik-rerun-mini: starts the failed and cancelled jobs of a pull request's
+# workflow runs again, on the head they ran on, for a tik ticket whose
+# resolver diagnosed the failure as outside the change.
+#
+#   tik-rerun-mini <ticket id> [--check]
+#
+# The permission is the diagnosis itself. ci.diagnosis starts with the ids of
+# the runs to start again:
+#
+#   rerun: <run id>[, <run id>...]; <job, log lines, cause outside the change>
+#
+# and a diagnosis without that start permits nothing, whatever its prose says.
+# The actor of the account that runs the script must have signed both
+# ci.diagnosis and ci.head, which tik admits from the resolver role only, and
+# ci.head must be the full head GitHub holds for the open pull request now.
+#
+# Each named run is judged for itself. It is started again only when it ran
+# for a pull_request event on that head, is the newest run of its workflow
+# there, has completed as failure, cancelled or timed_out, and is the first
+# try of its workflow on that head. Every attempt of every run of the
+# workflow on the head counts as a try, whoever started it, so a pull request
+# that was closed and reopened has used its re-run, and so has a second
+# diagnosis of the same head. A second failure is the maintainer's to judge.
+#
+# GitHub starts the jobs that failed or were cancelled and the jobs that need
+# them, keeps the results of the others, and keeps the commit, so the head,
+# its reviews and its diagnosis stand. A run of the merge queue has a head of
+# its own and is refused here, and starting it again would queue nothing.
+#
+# --check judges the same way and starts nothing.
+#
+# Exit codes: 0 every named run was started again (--check: may be), 1 at
+# least one was refused, 64 usage, 75 another tik-rerun-mini holds the
+# ticket's lock.
+#
+# Two fine-grained tokens of metiulo, each mode 0600 in the 0700 directory
+# ~/.local/state/metio/github of the account: read-token for every read and
+# rerun-token, with Actions read and write, for the one request that starts a
+# run again. Each reaches gh as GH_TOKEN in the environment of that gh process
+# only, never in an argument list, where any account could read it, and is
+# never printed.
+set -eu
+
+bin="${HOME}/.local/share/metio/bin"
+tokens="${HOME}/.local/state/metio/github"
+
+usage() {
+  echo "Usage: tik-rerun-mini <ticket id> [--check]" >&2
+  exit 64
+}
+
+die() {
+  echo "[ERROR] $*" >&2
+  exit 1
+}
+
+[ $# -ge 1 ] && [ $# -le 2 ] || usage
+id=$1
+mode=rerun
+case "${id}" in -*) usage ;; esac
+if [ $# -eq 2 ]; then
+  [ "$2" = --check ] || usage
+  mode=check
+fi
+settle=${TIK_RERUN_SETTLE_SECONDS:-2}
+case "${settle}" in '' | *[!0-9]*) die "TIK_RERUN_SETTLE_SECONDS must be a number" ;; esac
+
+actor=$("${bin}/tik-claude-mini" --print-actor) || die "this account has no tik actor"
+command -v gh > /dev/null 2>&1 || die "gh is not on PATH; install it with: breto install gh"
+command -v jq > /dev/null 2>&1 || die "jq is not on PATH"
+
+s=$("${bin}/tik-claude-mini" status "${id}" --format json) || die "cannot read ticket ${id} as ${actor}"
+# fact NAME: the value of a fact of the ticket, nothing when it is absent.
+fact() { printf '%s' "${s}" | jq -r --arg p "$1" '.facts[$p].value // "" | tostring | ltrimstr(":")'; }
+# by NAME: the actor that signed a fact.
+by() { printf '%s' "${s}" | jq -r --arg p "$1" '.facts[$p].by // ""'; }
+
+full=$(printf '%s' "${s}" | jq -r '.ticket // ""')
+printf '%s\n' "${full}" | grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+  || die "tik named no full ticket id for ${id}"
+short=$(printf '%s' "${full}" | cut -c1-8)
+
+if [ -z "${TIK_RERUN_MINI_LOCKED:-}" ]; then
+  lock="${XDG_CACHE_HOME:-${HOME}/.cache}/tik-rerun/${full}.lock"
+  mkdir -p "$(dirname "${lock}")"
+  TIK_RERUN_MINI_LOCKED=1
+  export TIK_RERUN_MINI_LOCKED
+  set -- "${full}"
+  [ "${mode}" = rerun ] || set -- "$@" --check
+  if command -v lockf > /dev/null 2>&1; then
+    exec lockf -k -t 0 "${lock}" /bin/sh "$0" "$@"
+  fi
+  exec flock --nonblock --conflict-exit-code 75 "${lock}" /bin/sh "$0" "$@"
+fi
+
+process=$(printf '%s' "${s}" | jq -r '.rules.process // "" | tostring | ltrimstr(":")')
+diagnosis=$(fact '[:ci :diagnosis]')
+[ -n "${diagnosis}" ] \
+  || die "ticket ${short} (${process}) records no ci.diagnosis; only a process whose definition declares it, such as feature, admits a re-run from here"
+for f in '[:ci :diagnosis]' '[:ci :head]'; do
+  [ "$(by "${f}")" = "${actor}" ] || die "${f} of ticket ${short} is not signed by ${actor}"
+done
+runs=$(printf '%s' "${diagnosis}" | jq -Rrs 'capture("^rerun: (?<ids>[0-9]+(, [0-9]+)*); .").ids | gsub(","; "")' 2> /dev/null) || runs=""
+[ -n "${runs}" ] \
+  || die "the diagnosis of ticket ${short} permits no re-run: it does not start with 'rerun: <run id>; '"
+
+repo=$(fact '[:repo]')
+url=$(fact '[:pr :url]')
+printf '%s\n' "${repo}" | grep -Eqx '[A-Za-z0-9_.][A-Za-z0-9._-]*' || die "ticket ${short} names no repository: ${repo}"
+number=${url##*/}
+case "${number}" in
+  '' | *[!0-9]*) die "ticket ${short} names no pull request of metio/${repo}: ${url}" ;;
+esac
+[ "${url}" = "https://github.com/metio/${repo}/pull/${number}" ] || die "the pull request ${url} is not one of metio/${repo}"
+
+# private PATH TYPE: the path is a TYPE (- file, d directory) that only the
+# current user may read, and no symbolic link; the same check as in
+# tik-claude-mini.
+private() {
+  # shellcheck disable=SC2012
+  line=$(ls -ldn "$1" 2> /dev/null) || die "$1 does not exist; the maintainer writes the tokens of the account that re-runs"
+  mode_bits=$(printf '%s\n' "${line}" | cut -c1-10)
+  owner=$(printf '%s\n' "${line}" | awk '{print $3}')
+  case "$2" in
+    -) want=-rw------- ;;
+    d) want=drwx------ ;;
+  esac
+  [ "${mode_bits}" = "${want}" ] || die "$1 has mode ${mode_bits}; it must be ${want}"
+  [ "${owner}" = "$(id -u)" ] || die "$1 belongs to uid ${owner}, not to $(id -un)"
+}
+
+# token FILE: the first line of the token FILE; read fails on a last line
+# without a newline, as pbpaste writes it, but still assigns that line.
+token() {
+  value=""
+  IFS= read -r value < "$1" || :
+  [ -n "${value}" ] || die "$1 is empty"
+  printf '%s' "${value}"
+}
+
+private "${tokens}" d
+private "${tokens}/read-token" -
+private "${tokens}/rerun-token" -
+read_token=$(token "${tokens}/read-token")
+gh_read() { GH_TOKEN="${read_token}" GH_HOST=github.com GH_PROMPT_DISABLED=1 gh api "$@" < /dev/null; }
+
+pr=$(gh_read "repos/metio/${repo}/pulls/${number}" --jq '"\(.state) \(.head.sha)"') || die "could not read ${url}"
+state=${pr%% *}
+head=${pr#* }
+[ "${state}" = open ] || die "${url} is ${state}"
+printf '%s\n' "${head}" | grep -Eqx '[0-9a-f]{40}' || die "GitHub named no full head for ${url}: ${head}"
+ci_head=$(fact '[:ci :head]')
+[ "${ci_head}" = "${head}" ] || die "${url} is at ${head}, but ticket ${short} diagnosed ${ci_head:-no head}; diagnose the head that stands"
+
+# One line per run of the head: id, workflow, event, status, conclusion,
+# attempt. The ids of runs only grow, so the largest is the newest.
+listed=$(gh_read --paginate "repos/metio/${repo}/actions/runs?head_sha=${head}&per_page=100" \
+  --jq '.workflow_runs[] | "\(.id) \(.workflow_id) \(.event) \(.status) \(.conclusion) \(.run_attempt)"') \
+  || die "could not list the workflow runs of ${head}"
+
+# refusal RUN: why the run is not started again, nothing when it may be.
+refusal() {
+  printf '%s\n' "${listed}" | awk -v run="$1" '
+    { workflow[$1] = $2; event[$1] = $3; status[$1] = $4; conclusion[$1] = $5; attempt[$1] = $6 }
+    END {
+      if (!(run in workflow)) { print "it is no run of the head; a run of the merge queue is never started again from here"; exit }
+      if (event[run] != "pull_request") { print "it ran for the event " event[run] ", not for the pull request"; exit }
+      if (status[run] != "completed") { print "it is still " status[run]; exit }
+      if (conclusion[run] != "failure" && conclusion[run] != "cancelled" && conclusion[run] != "timed_out") { print "it ended as " conclusion[run]; exit }
+      for (r in workflow) if (workflow[r] == workflow[run] && event[r] == event[run]) {
+        tries += attempt[r]
+        if (r + 0 > run + 0 && r + 0 > newer + 0) newer = r
+      }
+      if (newer) { print "the run " newer " of the same workflow replaced it"; exit }
+      if (tries > 1) print "its workflow has run " tries " times on this head, and a head gets one re-run; put the choice to the maintainer"
+    }'
+}
+
+result=0
+for run in ${runs}; do
+  why=$(refusal "${run}")
+  link="https://github.com/metio/${repo}/actions/runs/${run}"
+  if [ -n "${why}" ]; then
+    echo "[REFUSED] ${link}: ${why}" >&2
+    result=1
+    continue
+  fi
+  if [ "${mode}" = check ]; then
+    echo "[OK] ${link} may be started again on ${head}"
+    continue
+  fi
+  rerun_token=$(token "${tokens}/rerun-token")
+  if ! GH_TOKEN="${rerun_token}" GH_HOST=github.com GH_PROMPT_DISABLED=1 \
+    gh api --method POST "repos/metio/${repo}/actions/runs/${run}/rerun-failed-jobs" < /dev/null > /dev/null; then
+    echo "[ERROR] GitHub refused to start ${link} again" >&2
+    result=1
+    continue
+  fi
+  rerun_token=""
+  echo "[RERUN] ${link}: its failed and cancelled jobs start again on ${head}"
+  # The next call counts attempts, so the lock is held until GitHub shows
+  # the new one.
+  tries=0
+  while [ "$(gh_read "repos/metio/${repo}/actions/runs/${run}" --jq .run_attempt || :)" = 1 ]; do
+    tries=$((tries + 1))
+    [ "${tries}" -lt 10 ] || { echo "[WARN] GitHub does not show the new attempt of ${link} yet" >&2; break; }
+    sleep "${settle}"
+  done
+done
+exit "${result}"
