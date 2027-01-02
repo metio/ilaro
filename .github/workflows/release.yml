@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: The ilaro Authors
+# SPDX-License-Identifier: 0BSD
+
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+# Nothing another workflow cached reaches a release.
+cache-mode: none
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+jobs:
+  release:
+    # Machines trust only the signer release.yml@refs/heads/main, and a dispatch can pick any ref.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write # cosign keyless sign-blob
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        uses: metio/ci/needs-release@565374227e048644b1c83074c7ea61aa69b8185a # 2026.12.31133503
+        with:
+          paths: bin LICENSE README.md dev/pack.sh .github/workflows/release.yml
+      - id: version
+        if: steps.gate.outputs.needed == 'true'
+        uses: metio/ci/calver@565374227e048644b1c83074c7ea61aa69b8185a # 2026.12.31133503
+      - id: notes
+        name: Generate release notes
+        if: steps.gate.outputs.needed == 'true'
+        uses: metio/ci/release-notes@565374227e048644b1c83074c7ea61aa69b8185a # 2026.12.31133503
+        with:
+          version: ${{ steps.version.outputs.version }}
+          previous: ${{ steps.gate.outputs.last }}
+      - name: Pack the tools
+        if: steps.gate.outputs.needed == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: dev/pack.sh "$VERSION" dist
+      - name: Test the packed tools
+        if: steps.gate.outputs.needed == 'true'
+        run: dev/test-package.sh dist
+      - name: Sign the checksums
+        if: steps.gate.outputs.needed == 'true'
+        uses: metio/ci/cosign-sign-blob@565374227e048644b1c83074c7ea61aa69b8185a # 2026.12.31133503
+        with:
+          file: dist/SHA256SUMS
+      - name: Verify the signature as a machine does
+        if: steps.gate.outputs.needed == 'true'
+        run: |
+          cosign verify-blob --bundle dist/SHA256SUMS.bundle \
+            --certificate-identity https://github.com/metio/ilaro/.github/workflows/release.yml@refs/heads/main \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            dist/SHA256SUMS
+      - name: Tag and publish the GitHub release
+        if: steps.gate.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ github.sha }}
+          NOTES: ${{ steps.notes.outputs.file }}
+        run: gh release create "$VERSION" --target "$SHA" --notes-file "$NOTES" --title "$VERSION" dist/*

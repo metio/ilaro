@@ -2,7 +2,13 @@
 ;; SPDX-License-Identifier: 0BSD
 
 {:packages ["@lint"]
- :commands {"ci-local" {:run "true"
-                        :description "The checks to run before a push; none yet"}
-            "ci-full" {:depends ["ci-local"]
-                       :description "Every check, the long-running ones included; none yet"}}}
+ :commands {"ci-shell" {:run "git ls-files -z -- bin dev tests | xargs -0 shellcheck"
+                        :description "Lint the shell scripts git tracks"}
+            "test" {:run ["dev/test.sh"]
+                    :description "Run the test of every command in bin/"}
+            "test-package" {:run ["dev/test-package.sh"]
+                            :description "Pack HEAD as a release does, unpack it and run the tests on the unpacked commands"}
+            "ci-local" {:depends ["ci-lint" "ci-shell" "test"]
+                        :description "The checks to run before a push"}
+            "ci-full" {:depends ["ci-local" "test-package"]
+                       :description "What CI runs: ci-local and the tests on a packed release"}}}

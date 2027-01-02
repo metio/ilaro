@@ -11,12 +11,20 @@ on:
 permissions:
   contents: read
 jobs:
-  lint:
-    name: Lint
-    uses: metio/ci/.github/workflows/lint.yml@07236db4ab0856cd25373ba97f526103b3a777ba # 2026.12.18203606
+  linux:
+    name: Linux
+    uses: metio/ci/.github/workflows/ci-full.yml@565374227e048644b1c83074c7ea61aa69b8185a # 2026.12.31133503
+  # Verify leaves this job out of its needs: GitHub cancels a macOS job it
+  # cannot place on a hosted runner, and that must not block a merge. A macOS
+  # failure shows on the pull request without stopping the merge.
+  macos:
+    name: macOS
+    uses: metio/ci/.github/workflows/ci-full.yml@565374227e048644b1c83074c7ea61aa69b8185a # 2026.12.31133503
+    with:
+      runs-on: macos-latest
   verify:
     name: Verify
-    needs: [lint]
+    needs: [linux]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
